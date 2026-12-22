@@ -103,6 +103,7 @@ static NSColor *TelegramBlue(void) {
 @property (copy) NSString *downloadDir;
 @property (copy) NSString *filenameTemplate;
 @property (copy) NSString *speedMode;
+@property NSInteger maxConcurrent;
 @property (strong) NSMutableArray<NSMutableDictionary *> *jobs;
 @property (strong) NSArray<NSDictionary *> *files;
 @property (strong) NSMutableDictionary<NSString *, NSImage *> *thumbCache;
@@ -119,6 +120,7 @@ static NSColor *TelegramBlue(void) {
 @property (strong) NSTextField *dirLabel;
 @property (strong) NSPopUpButton *namingPopUp;
 @property (strong) NSPopUpButton *speedPopUp;
+@property (strong) NSPopUpButton *concurrentPopUp;
 @property (strong) NSStackView *jobsStack;
 @property (strong) NSStackView *filesStack;
 @property (strong) NSButton *clearJobsButton;
@@ -126,6 +128,18 @@ static NSColor *TelegramBlue(void) {
 @property (strong) NSButton *startQueueButton;
 @property (strong) NSButton *exportBackupButton;
 @property (strong) NSButton *deleteAllFilesButton;
+
+// Batch Sheet
+@property (strong) NSWindow *batchSheet;
+@property (strong) NSTextField *batchUrlField;
+@property (strong) NSSegmentedControl *batchModeSegment;
+@property (strong) NSPopUpButton *batchCountPopUp;
+@property (strong) NSView *batchLatestRow;
+@property (strong) NSView *batchRangeRow;
+@property (strong) NSTextField *batchStartIdField;
+@property (strong) NSTextField *batchEndIdField;
+@property (strong) NSTextField *batchFeedbackLabel;
+@property (strong) NSButton *batchScanButton;
 
 // Setup Sheet
 @property (strong) NSWindow *setupSheet;
@@ -155,6 +169,7 @@ static NSColor *TelegramBlue(void) {
     self.downloadDir = @"";
     self.filenameTemplate = @"code";
     self.speedMode = @"fast";
+    self.maxConcurrent = 2;
 
     NSString *bundleParent = [[[NSBundle mainBundle] bundleURL] URLByDeletingLastPathComponent].path;
     if ([[NSFileManager defaultManager] fileExistsAtPath:[bundleParent stringByAppendingPathComponent:@"cli_worker.py"]]) {
@@ -356,6 +371,7 @@ static NSColor *TelegramBlue(void) {
         dlBtn.bezelColor = TelegramBlue();
     }
     NSButton *pasteBtn = MakeIconButton(@"Dán", @"doc.on.clipboard", self, @selector(pasteClipboard:), NSControlSizeRegular);
+    NSButton *batchBtn = MakeIconButton(@"Hàng loạt...", @"square.stack.3d.down.right", self, @selector(openBatchSheet:), NSControlSizeRegular);
 
     NSView *spacer = [[NSView alloc] init];
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -364,6 +380,7 @@ static NSColor *TelegramBlue(void) {
 
     [btnRow addArrangedSubview:queueBtn];
     [btnRow addArrangedSubview:dlBtn];
+    [btnRow addArrangedSubview:batchBtn];
     [btnRow addArrangedSubview:pasteBtn];
     [btnRow addArrangedSubview:spacer];
     [btnRow addArrangedSubview:chooseDirBtn];
@@ -395,12 +412,24 @@ static NSColor *TelegramBlue(void) {
     self.speedPopUp.action = @selector(speedChanged:);
     self.speedPopUp.controlSize = NSControlSizeSmall;
 
+    NSTextField *concLbl = [NSTextField labelWithString:@"Đồng thời:"];
+    concLbl.font = [NSFont systemFontOfSize:11.5];
+    concLbl.textColor = [NSColor secondaryLabelColor];
+    self.concurrentPopUp = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.concurrentPopUp addItemsWithTitles:@[@"1 video", @"2 video", @"3 video"]];
+    [self.concurrentPopUp selectItemAtIndex:1];
+    self.concurrentPopUp.target = self;
+    self.concurrentPopUp.action = @selector(concurrentChanged:);
+    self.concurrentPopUp.controlSize = NSControlSizeSmall;
+
     NSView *optSp = [[NSView alloc] init];
     [optSp setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [optRow addArrangedSubview:nameLbl];
     [optRow addArrangedSubview:self.namingPopUp];
     [optRow addArrangedSubview:spdLbl];
     [optRow addArrangedSubview:self.speedPopUp];
+    [optRow addArrangedSubview:concLbl];
+    [optRow addArrangedSubview:self.concurrentPopUp];
     [optRow addArrangedSubview:optSp];
     [inputContent addArrangedSubview:optRow];
     [optRow.widthAnchor constraintEqualToAnchor:inputContent.widthAnchor].active = YES;
@@ -678,6 +707,14 @@ static NSColor *TelegramBlue(void) {
                 [self.speedPopUp selectItemAtIndex:idx];
             }
         }
+        NSNumber *mc = obj[@"max_concurrent"];
+        if ([mc isKindOfClass:[NSNumber class]]) {
+            NSInteger n = MAX(1, MIN(mc.integerValue, 3));
+            self.maxConcurrent = n;
+            if (self.concurrentPopUp) {
+                [self.concurrentPopUp selectItemAtIndex:(n - 1)];
+            }
+        }
         if (self.authorized) {
             self.codeSent = NO;
             self.needsPassword = NO;
@@ -712,8 +749,48 @@ static NSColor *TelegramBlue(void) {
         NSString *msg = obj[@"message"] ?: @"Có lỗi xảy ra.";
         if (self.setupSheet && self.window.attachedSheet == self.setupSheet) {
             [self setSetupFeedback:msg isError:YES];
+        } else if (self.batchSheet && self.window.attachedSheet == self.batchSheet) {
+            self.batchScanButton.enabled = YES;
+            self.batchFeedbackLabel.stringValue = msg;
+            self.batchFeedbackLabel.textColor = [NSColor systemRedColor];
+            self.batchFeedbackLabel.hidden = NO;
         } else {
             [self showDownloadError:msg];
+        }
+    } else if ([type isEqualToString:@"batch_found"]) {
+        if (self.batchScanButton) self.batchScanButton.enabled = YES;
+        NSArray *urls = obj[@"urls"];
+        NSInteger skipped = [obj[@"skipped"] integerValue];
+        NSString *src = obj[@"source"] ?: @"kênh";
+        NSInteger added = 0;
+        if ([urls isKindOfClass:[NSArray class]]) {
+            NSMutableSet *existingUrls = [NSMutableSet set];
+            for (NSDictionary *j in self.jobs) {
+                NSString *u = j[@"url"];
+                if (u.length > 0) [existingUrls addObject:u];
+            }
+            for (NSString *u in urls) {
+                if (![u isKindOfClass:[NSString class]] || u.length == 0) continue;
+                if ([existingUrls containsObject:u]) {
+                    skipped++;
+                    continue;
+                }
+                [existingUrls addObject:u];
+                NSString *jid = [[[NSUUID UUID] UUIDString] substringToIndex:8];
+                [self.jobs insertObject:[@{
+                    @"id": jid, @"url": u, @"status": @"queued",
+                    @"message": @"Trong hàng chờ (quét hàng loạt)",
+                    @"progress": @0, @"downloaded": @0, @"total": @0, @"speed_bps": @0
+                } mutableCopy] atIndex:0];
+                added++;
+            }
+        }
+        [self persistJobs];
+        [self reloadJobsUI];
+        if (self.batchFeedbackLabel) {
+            self.batchFeedbackLabel.stringValue = [NSString stringWithFormat:@"%@: đã thêm %ld video vào hàng chờ (bỏ qua %ld trùng/đã tải).", src, (long)added, (long)skipped];
+            self.batchFeedbackLabel.textColor = [NSColor systemGreenColor];
+            self.batchFeedbackLabel.hidden = NO;
         }
     } else if ([type isEqualToString:@"job"]) {
         NSString *jid = obj[@"id"];
@@ -781,7 +858,7 @@ static NSColor *TelegramBlue(void) {
     NSInteger queuedCount = 0;
     for (NSDictionary *j in self.jobs) {
         NSString *s = j[@"status"];
-        if ([s isEqualToString:@"fetching"] || [s isEqualToString:@"downloading"]) {
+        if ([s isEqualToString:@"waiting"] || [s isEqualToString:@"fetching"] || [s isEqualToString:@"downloading"]) {
             hasActive = YES;
         } else if ([s isEqualToString:@"queued"]) {
             queuedCount++;
@@ -811,7 +888,8 @@ static NSColor *TelegramBlue(void) {
 
         NSString *status = job[@"status"];
         BOOL isQueued = [status isEqualToString:@"queued"];
-        BOOL isActive = [status isEqualToString:@"fetching"] || [status isEqualToString:@"downloading"];
+        BOOL isWaiting = [status isEqualToString:@"waiting"];
+        BOOL isActive = isWaiting || [status isEqualToString:@"fetching"] || [status isEqualToString:@"downloading"];
         double pct = [job[@"progress"] doubleValue];
         long long dl = [job[@"downloaded"] longLongValue];
         long long tot = [job[@"total"] longLongValue];
@@ -838,6 +916,9 @@ static NSColor *TelegramBlue(void) {
             badgeColor = [NSColor systemOrangeColor];
         } else if (isQueued) {
             badge = @"Hàng chờ";
+            badgeColor = [NSColor secondaryLabelColor];
+        } else if (isWaiting) {
+            badge = @"Chờ lượt";
             badgeColor = [NSColor secondaryLabelColor];
         } else {
             badge = [NSString stringWithFormat:@"%d%%", (int)llround(pct)];
@@ -1062,6 +1143,172 @@ static NSColor *TelegramBlue(void) {
     NSString *mode = (idx == 0) ? @"standard" : ((idx == 2) ? @"max" : @"fast");
     self.speedMode = mode;
     [self sendCommand:@{@"cmd": @"set_speed_mode", @"mode": mode}];
+}
+
+- (void)concurrentChanged:(NSPopUpButton *)sender {
+    NSInteger n = sender.indexOfSelectedItem + 1;
+    self.maxConcurrent = MAX(1, MIN(n, 3));
+    [self sendCommand:@{@"cmd": @"set_max_concurrent", @"count": @(self.maxConcurrent)}];
+}
+
+#pragma mark - Batch Scan Sheet
+
+- (void)openBatchSheet:(id)sender {
+    if (!self.authorized) {
+        [self openSetupSheet:nil];
+        return;
+    }
+    if (!self.batchSheet) {
+        [self buildBatchSheet];
+    }
+    self.batchFeedbackLabel.hidden = YES;
+    self.batchScanButton.enabled = YES;
+    if (self.window.attachedSheet == nil) {
+        [self.window beginSheet:self.batchSheet completionHandler:nil];
+    }
+}
+
+- (void)closeBatchSheet:(id)sender {
+    if (self.batchSheet) {
+        [self.window endSheet:self.batchSheet];
+    }
+}
+
+- (void)batchModeChanged:(NSSegmentedControl *)sender {
+    BOOL isRange = (sender.selectedSegment == 1);
+    self.batchLatestRow.hidden = isRange;
+    self.batchRangeRow.hidden = !isRange;
+}
+
+- (void)startBatchScan:(id)sender {
+    NSString *url = [self.batchUrlField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (url.length == 0) {
+        self.batchFeedbackLabel.stringValue = @"Vui lòng nhập link kênh hoặc tin nhắn Telegram.";
+        self.batchFeedbackLabel.textColor = [NSColor systemRedColor];
+        self.batchFeedbackLabel.hidden = NO;
+        return;
+    }
+    BOOL isRange = (self.batchModeSegment.selectedSegment == 1);
+    self.batchScanButton.enabled = NO;
+    self.batchFeedbackLabel.stringValue = @"Đang quét danh sách video từ Telegram...";
+    self.batchFeedbackLabel.textColor = [NSColor secondaryLabelColor];
+    self.batchFeedbackLabel.hidden = NO;
+
+    if (isRange) {
+        NSInteger sId = self.batchStartIdField.integerValue;
+        NSInteger eId = self.batchEndIdField.integerValue;
+        [self sendCommand:@{
+            @"cmd": @"scan_batch",
+            @"url": url,
+            @"mode": @"range",
+            @"start_id": @(sId),
+            @"end_id": @(eId),
+        }];
+    } else {
+        NSInteger sel = self.batchCountPopUp.indexOfSelectedItem;
+        NSInteger count = (sel == 0) ? 10 : ((sel == 1) ? 20 : ((sel == 2) ? 50 : 0));
+        [self sendCommand:@{
+            @"cmd": @"scan_batch",
+            @"url": url,
+            @"mode": @"latest",
+            @"count": @(count),
+        }];
+    }
+}
+
+- (void)buildBatchSheet {
+    self.batchSheet = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 500, 320)
+                                                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                    backing:NSBackingStoreBuffered
+                                                      defer:NO];
+    NSView *cv = self.batchSheet.contentView;
+    NSStackView *stack = [[NSStackView alloc] init];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 12;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [cv addSubview:stack];
+
+    NSTextField *hdr = [NSTextField labelWithString:@"Tải hàng loạt theo kênh / khoảng tin nhắn"];
+    hdr.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    [stack addArrangedSubview:hdr];
+
+    NSTextField *hint = [NSTextField wrappingLabelWithString:@"Dán link kênh hoặc 1 tin nhắn bất kỳ (ví dụ https://t.me/channel_name hoặc https://t.me/c/123456/100). Video trùng hoặc đã tải sẽ tự động bỏ qua."];
+    hint.font = [NSFont systemFontOfSize:11.5];
+    hint.textColor = [NSColor secondaryLabelColor];
+    [stack addArrangedSubview:hint];
+
+    self.batchUrlField = [[NSTextField alloc] init];
+    self.batchUrlField.placeholderString = @"https://t.me/channel_name/100";
+    self.batchUrlField.translatesAutoresizingMaskIntoConstraints = NO;
+    [stack addArrangedSubview:self.batchUrlField];
+    [self.batchUrlField.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+    [self.batchUrlField.heightAnchor constraintEqualToConstant:26].active = YES;
+
+    self.batchModeSegment = [NSSegmentedControl segmentedControlWithLabels:@[@"Video mới nhất", @"Theo khoảng ID"]
+                                                              trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                    target:self
+                                                                    action:@selector(batchModeChanged:)];
+    self.batchModeSegment.selectedSegment = 0;
+    [stack addArrangedSubview:self.batchModeSegment];
+
+    // Latest row
+    NSStackView *latestRow = [[NSStackView alloc] init];
+    latestRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    latestRow.spacing = 8;
+    [latestRow addArrangedSubview:[NSTextField labelWithString:@"Số lượng:"]];
+    self.batchCountPopUp = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.batchCountPopUp addItemsWithTitles:@[@"10 video mới nhất", @"20 video mới nhất", @"50 video mới nhất", @"Tất cả gần đây (tối đa 200)"]];
+    [latestRow addArrangedSubview:self.batchCountPopUp];
+    self.batchLatestRow = latestRow;
+    [stack addArrangedSubview:latestRow];
+
+    // Range row
+    NSStackView *rangeRow = [[NSStackView alloc] init];
+    rangeRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    rangeRow.spacing = 8;
+    [rangeRow addArrangedSubview:[NSTextField labelWithString:@"Từ ID:"]];
+    self.batchStartIdField = [[NSTextField alloc] init];
+    self.batchStartIdField.placeholderString = @"100";
+    [self.batchStartIdField.widthAnchor constraintEqualToConstant:100].active = YES;
+    [rangeRow addArrangedSubview:self.batchStartIdField];
+    [rangeRow addArrangedSubview:[NSTextField labelWithString:@"Đến ID:"]];
+    self.batchEndIdField = [[NSTextField alloc] init];
+    self.batchEndIdField.placeholderString = @"150";
+    [self.batchEndIdField.widthAnchor constraintEqualToConstant:100].active = YES;
+    [rangeRow addArrangedSubview:self.batchEndIdField];
+    rangeRow.hidden = YES;
+    self.batchRangeRow = rangeRow;
+    [stack addArrangedSubview:rangeRow];
+
+    self.batchFeedbackLabel = [NSTextField wrappingLabelWithString:@""];
+    self.batchFeedbackLabel.font = [NSFont systemFontOfSize:12];
+    self.batchFeedbackLabel.hidden = YES;
+    [stack addArrangedSubview:self.batchFeedbackLabel];
+
+    NSStackView *footer = [[NSStackView alloc] init];
+    footer.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    footer.spacing = 8;
+    self.batchScanButton = MakeIconButton(@"Quét & thêm vào hàng chờ", @"magnifyingglass", self, @selector(startBatchScan:), NSControlSizeRegular);
+    if (@available(macOS 11.0, *)) {
+        self.batchScanButton.bezelColor = TelegramBlue();
+    }
+    NSView *fSp = [[NSView alloc] init];
+    [fSp setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSButton *closeBtn = [NSButton buttonWithTitle:@"Đóng" target:self action:@selector(closeBatchSheet:)];
+    closeBtn.keyEquivalent = @"\033";
+    [footer addArrangedSubview:self.batchScanButton];
+    [footer addArrangedSubview:fSp];
+    [footer addArrangedSubview:closeBtn];
+    [stack addArrangedSubview:footer];
+    [footer.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:cv.topAnchor constant:18],
+        [stack.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:20],
+        [stack.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-20],
+        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:cv.bottomAnchor constant:-16],
+    ]];
 }
 
 - (void)exportLinksBackup:(id)sender {

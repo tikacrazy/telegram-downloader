@@ -72,6 +72,15 @@ def get_speed_mode() -> str:
     return raw if raw in {"standard", "fast", "max"} else "fast"
 
 
+def get_max_concurrent() -> int:
+    raw = os.getenv("MAX_CONCURRENT", "2").strip() or "2"
+    try:
+        n = int(raw)
+        return max(1, min(n, 3))
+    except ValueError:
+        return 2
+
+
 def speed_connections(mode: str) -> int:
     return {"standard": 1, "fast": 4, "max": 8}.get(mode, 4)
 
@@ -209,6 +218,8 @@ class Worker:
         self._tasks: Dict[str, asyncio.Task] = {}
         self._partial_files: Dict[str, Path] = {}
         self._inflight_targets: set[str] = set()
+        self._semaphore_limit: int = get_max_concurrent()
+        self._semaphore: asyncio.Semaphore = asyncio.Semaphore(self._semaphore_limit)
 
     async def ensure_client(self, force_recreate: bool = False) -> TelegramClient:
         api_id, api_hash = get_credentials()
@@ -261,6 +272,7 @@ class Worker:
             "download_dir": str(get_download_dir()),
             "filename_template": get_filename_template(),
             "speed_mode": get_speed_mode(),
+            "max_concurrent": get_max_concurrent(),
             "error": error,
         }
 
@@ -331,6 +343,116 @@ class Worker:
         secure_file_perms(ENV_PATH)
         os.environ["SPEED_MODE"] = m
         emit(await self.status())
+
+    async def set_max_concurrent(self, count: int) -> None:
+        n = max(1, min(int(count), 3))
+        if not ENV_PATH.exists():
+            ENV_PATH.write_text("", encoding="utf-8")
+        set_key(str(ENV_PATH), "MAX_CONCURRENT", str(n))
+        secure_file_perms(ENV_PATH)
+        os.environ["MAX_CONCURRENT"] = str(n)
+        self._semaphore_limit = n
+        self._semaphore = asyncio.Semaphore(n)
+        emit(await self.status())
+
+    async def scan_batch(self, raw_url: str, mode: str, count: int = 10, start_id: int = 0, end_id: int = 0) -> None:
+        raw = raw_url.strip()
+        if not raw:
+            raise ValueError("Vui lòng nhập link kênh hoặc tin nhắn Telegram.")
+
+        client = await self.ensure_client()
+        if not await client.is_user_authorized():
+            raise ValueError("Bạn chưa đăng nhập Telegram.")
+
+        # Support both full message links and bare channel links (e.g. https://t.me/channel)
+        parsed = None
+        try:
+            parsed = parse_telegram_link(raw)
+        except ValueError:
+            pass
+
+        is_private = False
+        channel_id_num: Optional[int] = None
+        username: Optional[str] = None
+        if parsed:
+            is_private = parsed.is_private
+            channel_id_num = parsed.channel_id
+            username = parsed.username
+            if is_private:
+                entity = await client.get_entity(parsed.peer_channel_id)
+                source_label = getattr(entity, "title", None) or f"channel_{parsed.channel_id}"
+            else:
+                entity = await client.get_entity(parsed.username)
+                source_label = getattr(entity, "username", None) or parsed.username
+        else:
+            cleaned = raw.removeprefix("https://").removeprefix("http://").removeprefix("www.")
+            for prefix in ("t.me/", "telegram.me/", "telegram.dog/"):
+                if cleaned.lower().startswith(prefix):
+                    cleaned = cleaned[len(prefix):]
+                    break
+            slug = cleaned.split("/")[0].split("?")[0].strip().lstrip("@")
+            if not slug:
+                raise ValueError("Link kênh Telegram không hợp lệ.")
+            entity = await client.get_entity(slug)
+            username = getattr(entity, "username", None) or slug
+            source_label = username
+
+        download_dir = get_download_dir()
+        found_urls: List[str] = []
+        skipped = 0
+
+        def make_url(msg_id: int) -> str:
+            if is_private and channel_id_num:
+                return f"https://t.me/c/{channel_id_num}/{msg_id}"
+            return f"https://t.me/{username}/{msg_id}"
+
+        def already_downloaded(msg: Message) -> bool:
+            if not msg.document:
+                return False
+            expected = int(msg.document.size or 0)
+            if expected <= 0:
+                return False
+            fname = pick_filename(msg, f"{source_label}_{msg.id}", source_label=source_label)
+            p = download_dir / fname
+            return p.exists() and p.stat().st_size == expected
+
+        if mode == "range":
+            lo = max(1, min(int(start_id), int(end_id)))
+            hi = max(int(start_id), int(end_id))
+            if hi - lo > 300:
+                raise ValueError("Khoảng ID tối đa mỗi lần quét là 300 tin nhắn để tránh FloodWait.")
+            all_ids = list(range(lo, hi + 1))
+            for i in range(0, len(all_ids), 50):
+                chunk = all_ids[i:i + 50]
+                msgs = await client.get_messages(entity, ids=chunk)
+                for m in msgs:
+                    if not m or not is_video_message(m):
+                        continue
+                    if already_downloaded(m):
+                        skipped += 1
+                        continue
+                    found_urls.append(make_url(m.id))
+        else:
+            target_count = int(count)
+            cap = 200 if target_count <= 0 else min(target_count, 200)
+            scan_limit = max(cap * 5, 100) if target_count > 0 else 500
+            async for m in client.iter_messages(entity, limit=scan_limit):
+                if not is_video_message(m):
+                    continue
+                if already_downloaded(m):
+                    skipped += 1
+                    continue
+                found_urls.append(make_url(m.id))
+                if len(found_urls) >= cap:
+                    break
+            found_urls.reverse()  # oldest -> newest
+
+        emit({
+            "type": "batch_found",
+            "source": source_label,
+            "urls": found_urls,
+            "skipped": skipped,
+        })
 
     async def send_code(self, phone: str) -> None:
         phone_clean = phone.strip()
@@ -449,91 +571,95 @@ class Worker:
             if not await client.is_user_authorized():
                 raise ValueError("Bạn chưa đăng nhập Telegram.")
 
-            emit_job("fetching", "Đang lấy thông tin video...")
-            source_label, messages = await self._resolve_messages(client, parsed)
-            download_dir = get_download_dir()
-            total_files = len(messages)
+            if self._semaphore.locked():
+                emit_job("waiting", "Chờ lượt tải (giới hạn song song)...")
 
-            mode = get_speed_mode()
-            conns = speed_connections(mode)
-            skipped = 0
+            async with self._semaphore:
+                emit_job("fetching", "Đang lấy thông tin video...")
+                source_label, messages = await self._resolve_messages(client, parsed)
+                download_dir = get_download_dir()
+                total_files = len(messages)
 
-            for idx, msg in enumerate(messages, start=1):
-                filename = pick_filename(msg, f"{source_label}_{msg.id}", source_label=source_label)
-                final_target = download_dir / filename
-                expected_size = int(msg.document.size or 0) if msg.document else 0
-                dedupe_key = str(final_target.resolve())
+                mode = get_speed_mode()
+                conns = speed_connections(mode)
+                skipped = 0
 
-                # Skip duplicate if already being downloaded right now
-                if dedupe_key in self._inflight_targets:
-                    skipped += 1
-                    emit_job("downloading", f"Đang tải ở tác vụ khác (bỏ qua trùng): {final_target.name}", 100.0, 0, 0, 0.0)
-                    continue
-
-                # Skip duplicate if destination already exists with the same size
-                if expected_size > 0 and final_target.exists() and final_target.stat().st_size == expected_size:
-                    skipped += 1
-                    pct = idx / total_files * 100.0
-                    emit_job("downloading", f"Đã có sẵn (bỏ qua trùng): {final_target.name}", pct, expected_size, expected_size, 0.0)
-                    continue
-
-                if final_target.exists():
-                    final_target = unique_path(download_dir, filename)
+                for idx, msg in enumerate(messages, start=1):
+                    filename = pick_filename(msg, f"{source_label}_{msg.id}", source_label=source_label)
+                    final_target = download_dir / filename
+                    expected_size = int(msg.document.size or 0) if msg.document else 0
                     dedupe_key = str(final_target.resolve())
 
-                self._inflight_targets.add(dedupe_key)
-                part_target = final_target.with_name(final_target.name + ".part")
-                self._partial_files[job_id] = part_target
-                start_time = time.time()
-                last_update = 0.0
+                    # Skip duplicate if already being downloaded right now
+                    if dedupe_key in self._inflight_targets:
+                        skipped += 1
+                        emit_job("downloading", f"Đang tải ở tác vụ khác (bỏ qua trùng): {final_target.name}", 100.0, 0, 0, 0.0)
+                        continue
 
-                def progress_cb(current: int, total: int) -> None:
-                    nonlocal last_update
-                    now = time.time()
-                    if now - last_update < 0.12 and current < total:
-                        return
-                    last_update = now
-                    elapsed = max(now - start_time, 0.001)
-                    file_pct = (current / total * 100.0) if total else 0.0
-                    pct = ((idx - 1) + file_pct / 100.0) / total_files * 100.0
-                    tag = f" ({conns}x)" if conns > 1 else ""
-                    label = f"Đang tải ({idx}/{total_files}){tag}: {final_target.name}" if total_files > 1 else f"Đang tải{tag}: {final_target.name}"
-                    emit_job("downloading", label, pct, current, total, current / elapsed)
+                    # Skip duplicate if destination already exists with the same size
+                    if expected_size > 0 and final_target.exists() and final_target.stat().st_size == expected_size:
+                        skipped += 1
+                        pct = idx / total_files * 100.0
+                        emit_job("downloading", f"Đã có sẵn (bỏ qua trùng): {final_target.name}", pct, expected_size, expected_size, 0.0)
+                        continue
 
-                try:
-                    saved_path: Optional[Path] = None
-                    if conns > 1:
-                        saved_path = await parallel_download_message(
-                            client,
-                            msg,
-                            part_target,
-                            connections=conns,
-                            progress_callback=progress_cb,
-                        )
-                        if saved_path is None and part_target.exists():
-                            try:
-                                part_target.unlink()
-                            except Exception:
-                                pass
+                    if final_target.exists():
+                        final_target = unique_path(download_dir, filename)
+                        dedupe_key = str(final_target.resolve())
 
-                    if saved_path is None:
-                        saved_str = await client.download_media(msg, file=str(part_target), progress_callback=progress_cb)
-                        if not saved_str:
-                            raise ValueError("Telegram không trả về dữ liệu video.")
-                        saved_path = Path(saved_str)
+                    self._inflight_targets.add(dedupe_key)
+                    part_target = final_target.with_name(final_target.name + ".part")
+                    self._partial_files[job_id] = part_target
+                    start_time = time.time()
+                    last_update = 0.0
 
-                    saved_path.replace(final_target)
-                    self._partial_files.pop(job_id, None)
-                finally:
-                    self._inflight_targets.discard(dedupe_key)
+                    def progress_cb(current: int, total: int) -> None:
+                        nonlocal last_update
+                        now = time.time()
+                        if now - last_update < 0.12 and current < total:
+                            return
+                        last_update = now
+                        elapsed = max(now - start_time, 0.001)
+                        file_pct = (current / total * 100.0) if total else 0.0
+                        pct = ((idx - 1) + file_pct / 100.0) / total_files * 100.0
+                        tag = f" ({conns}x)" if conns > 1 else ""
+                        label = f"Đang tải ({idx}/{total_files}){tag}: {final_target.name}" if total_files > 1 else f"Đang tải{tag}: {final_target.name}"
+                        emit_job("downloading", label, pct, current, total, current / elapsed)
 
-            if skipped == total_files:
-                emit_job("done", f"Đã có sẵn {skipped} video (bỏ qua trùng).", 100.0)
-            elif skipped > 0:
-                emit_job("done", f"Xong! Tải {total_files - skipped}, bỏ qua trùng {skipped}.", 100.0)
-            else:
-                emit_job("done", f"Hoàn tất! Đã tải {total_files} video.", 100.0)
-            emit({"type": "files", "download_dir": str(download_dir), "files": self.list_files()})
+                    try:
+                        saved_path: Optional[Path] = None
+                        if conns > 1:
+                            saved_path = await parallel_download_message(
+                                client,
+                                msg,
+                                part_target,
+                                connections=conns,
+                                progress_callback=progress_cb,
+                            )
+                            if saved_path is None and part_target.exists():
+                                try:
+                                    part_target.unlink()
+                                except Exception:
+                                    pass
+
+                        if saved_path is None:
+                            saved_str = await client.download_media(msg, file=str(part_target), progress_callback=progress_cb)
+                            if not saved_str:
+                                raise ValueError("Telegram không trả về dữ liệu video.")
+                            saved_path = Path(saved_str)
+
+                        saved_path.replace(final_target)
+                        self._partial_files.pop(job_id, None)
+                    finally:
+                        self._inflight_targets.discard(dedupe_key)
+
+                if skipped == total_files:
+                    emit_job("done", f"Đã có sẵn {skipped} video (bỏ qua trùng).", 100.0)
+                elif skipped > 0:
+                    emit_job("done", f"Xong! Tải {total_files - skipped}, bỏ qua trùng {skipped}.", 100.0)
+                else:
+                    emit_job("done", f"Hoàn tất! Đã tải {total_files} video.", 100.0)
+                emit({"type": "files", "download_dir": str(download_dir), "files": self.list_files()})
         except asyncio.CancelledError:
             partial = self._partial_files.pop(job_id, None)
             if partial and partial.exists():
@@ -574,6 +700,18 @@ class Worker:
                 await self.set_filename_template(str(req.get("template", "original")))
             elif cmd == "set_speed_mode":
                 await self.set_speed_mode(str(req.get("mode", "fast")))
+            elif cmd == "set_max_concurrent":
+                await self.set_max_concurrent(int(req.get("count", 2)))
+            elif cmd == "scan_batch":
+                asyncio.create_task(
+                    self.scan_batch(
+                        str(req.get("url", "")),
+                        str(req.get("mode", "latest")),
+                        int(req.get("count", 10)),
+                        int(req.get("start_id", 0)),
+                        int(req.get("end_id", 0)),
+                    )
+                )
             elif cmd == "save_jobs":
                 jobs = req.get("jobs", [])
                 if isinstance(jobs, list):

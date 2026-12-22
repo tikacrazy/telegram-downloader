@@ -8,6 +8,8 @@
 
 ## Tính năng nổi bật
 - **Tải siêu tốc đa kết nối**: tùy chọn `Tiêu chuẩn (1x)`, `Nhanh (4x)`, `Tối đa (8x)` (MTProto `512 KB/chunk`, tự fallback về `download_media` nếu gặp lỗi).
+- **Tải song song có kiểm soát**: giới hạn `1 / 2 / 3` video tải cùng lúc (`MAX_CONCURRENT`, mặc định `2`) để nhanh hơn mà hạn chế `FloodWait`.
+- **Tải hàng loạt theo kênh / khoảng tin nhắn**: dán link kênh hoặc tin nhắn → quét **10 / 20 / 50 / tất cả gần đây (tối đa 200)** hoặc **theo khoảng ID (`#100` → `#150`)**, tự lọc video và bỏ qua file trùng/đã tải.
 - **Hàng chờ (Queue) thông minh**: dán link → **Thêm vào hàng chờ** (chưa tải ngay), hỗ trợ **Tải từng link**, **Bắt đầu tải hàng chờ**, **Dừng / Dừng tất cả**, **Thử lại**, và tự lưu/khôi phục khi tắt app hoặc tắt máy.
 - **Chống tải trùng & tải an toàn**: chỉ tải đúng 1 tin nhắn theo link (không tự bung trùng album), tải vào file `.part` tạm rồi mới đổi sang `.mp4` khi hoàn tất.
 - **Đặt tên gọn gàng**: mặc định **`Kênh + mã ID`** (ví dụ `https://t.me/channel_name/123` → `channel_name_123.mp4`) hoặc **`Kênh + ngày + ID`**.
