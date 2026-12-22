@@ -96,6 +96,7 @@ static NSColor *TelegramBlue(void) {
 @property (strong) NSStackView *filesStack;
 @property (strong) NSButton *clearJobsButton;
 @property (strong) NSButton *cancelAllButton;
+@property (strong) NSButton *startQueueButton;
 
 // Setup Sheet
 @property (strong) NSWindow *setupSheet;
@@ -318,13 +319,15 @@ static NSColor *TelegramBlue(void) {
     NSStackView *btnRow = [[NSStackView alloc] init];
     btnRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     btnRow.spacing = 10;
-    NSButton *dlBtn = [NSButton buttonWithTitle:@"Tải video" target:self action:@selector(startDownload:)];
+    NSButton *dlBtn = [NSButton buttonWithTitle:@"Tải ngay" target:self action:@selector(startDownload:)];
     dlBtn.bezelStyle = NSBezelStyleRounded;
-    dlBtn.keyEquivalent = @"\r";
     dlBtn.hasDestructiveAction = NO;
     if (@available(macOS 11.0, *)) {
         dlBtn.bezelColor = TelegramBlue();
     }
+    NSButton *queueBtn = [NSButton buttonWithTitle:@"Thêm vào hàng chờ" target:self action:@selector(enqueueOnly:)];
+    queueBtn.bezelStyle = NSBezelStyleRounded;
+    queueBtn.keyEquivalent = @"\r";
     NSButton *pasteBtn = [NSButton buttonWithTitle:@"Dán Clipboard" target:self action:@selector(pasteClipboard:)];
 
     self.namingPopUp = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
@@ -337,6 +340,7 @@ static NSColor *TelegramBlue(void) {
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSButton *chooseDirBtn = [NSButton buttonWithTitle:@"Đổi thư mục" target:self action:@selector(chooseDownloadFolder:)];
     NSButton *folderBtn = [NSButton buttonWithTitle:@"Mở thư mục" target:self action:@selector(openDownloadFolder:)];
+    [btnRow addArrangedSubview:queueBtn];
     [btnRow addArrangedSubview:dlBtn];
     [btnRow addArrangedSubview:pasteBtn];
     [btnRow addArrangedSubview:self.namingPopUp];
@@ -352,6 +356,14 @@ static NSColor *TelegramBlue(void) {
     NSStackView *jobsActionRow = [[NSStackView alloc] init];
     jobsActionRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     jobsActionRow.spacing = 8;
+
+    self.startQueueButton = [NSButton buttonWithTitle:@"Bắt đầu tải hàng chờ" target:self action:@selector(startQueuedJobs:)];
+    self.startQueueButton.controlSize = NSControlSizeSmall;
+    self.startQueueButton.hidden = YES;
+    if (@available(macOS 11.0, *)) {
+        self.startQueueButton.bezelColor = TelegramBlue();
+    }
+    [jobsActionRow addArrangedSubview:self.startQueueButton];
 
     self.cancelAllButton = [NSButton buttonWithTitle:@"Dừng tất cả" target:self action:@selector(cancelAllJobs:)];
     self.cancelAllButton.controlSize = NSControlSizeSmall;
@@ -650,12 +662,18 @@ static NSColor *TelegramBlue(void) {
         [v removeFromSuperview];
     }
     BOOL hasActive = NO;
+    NSInteger queuedCount = 0;
     for (NSDictionary *j in self.jobs) {
         NSString *s = j[@"status"];
-        if ([s isEqualToString:@"queued"] || [s isEqualToString:@"fetching"] || [s isEqualToString:@"downloading"]) {
+        if ([s isEqualToString:@"fetching"] || [s isEqualToString:@"downloading"]) {
             hasActive = YES;
-            break;
+        } else if ([s isEqualToString:@"queued"]) {
+            queuedCount++;
         }
+    }
+    self.startQueueButton.hidden = (queuedCount == 0);
+    if (queuedCount > 0) {
+        self.startQueueButton.title = [NSString stringWithFormat:@"Bắt đầu tải hàng chờ (%ld)", (long)queuedCount];
     }
     self.cancelAllButton.hidden = !hasActive;
     self.clearJobsButton.hidden = (self.jobs.count == 0);
@@ -675,7 +693,8 @@ static NSColor *TelegramBlue(void) {
         row.translatesAutoresizingMaskIntoConstraints = NO;
 
         NSString *status = job[@"status"];
-        BOOL isActive = [status isEqualToString:@"queued"] || [status isEqualToString:@"fetching"] || [status isEqualToString:@"downloading"];
+        BOOL isQueued = [status isEqualToString:@"queued"];
+        BOOL isActive = [status isEqualToString:@"fetching"] || [status isEqualToString:@"downloading"];
         double pct = [job[@"progress"] doubleValue];
         long long dl = [job[@"downloaded"] longLongValue];
         long long tot = [job[@"total"] longLongValue];
@@ -687,6 +706,7 @@ static NSColor *TelegramBlue(void) {
         if ([status isEqualToString:@"done"]) msgLabel.textColor = [NSColor systemGreenColor];
         else if ([status isEqualToString:@"error"]) msgLabel.textColor = [NSColor systemRedColor];
         else if ([status isEqualToString:@"cancelled"]) msgLabel.textColor = [NSColor systemOrangeColor];
+        else if (isQueued) msgLabel.textColor = [NSColor secondaryLabelColor];
 
         NSString *badge;
         NSColor *badgeColor;
@@ -699,6 +719,9 @@ static NSColor *TelegramBlue(void) {
         } else if ([status isEqualToString:@"cancelled"]) {
             badge = @"Đã dừng";
             badgeColor = [NSColor systemOrangeColor];
+        } else if (isQueued) {
+            badge = @"Hàng chờ";
+            badgeColor = [NSColor secondaryLabelColor];
         } else {
             badge = [NSString stringWithFormat:@"%d%%", (int)llround(pct)];
             badgeColor = TelegramBlue();
@@ -715,7 +738,16 @@ static NSColor *TelegramBlue(void) {
         [top addArrangedSubview:msgLabel];
         [top addArrangedSubview:sp];
         [top addArrangedSubview:pctLabel];
-        if (isActive) {
+        if (isQueued) {
+            NSButton *startOneBtn = [NSButton buttonWithTitle:@"Tải" target:self action:@selector(retryJobAction:)];
+            startOneBtn.tag = (NSInteger)i;
+            startOneBtn.controlSize = NSControlSizeSmall;
+            NSButton *removeBtn = [NSButton buttonWithTitle:@"Xóa" target:self action:@selector(removeQueuedJobAction:)];
+            removeBtn.tag = (NSInteger)i;
+            removeBtn.controlSize = NSControlSizeSmall;
+            [top addArrangedSubview:startOneBtn];
+            [top addArrangedSubview:removeBtn];
+        } else if (isActive) {
             NSButton *stopBtn = [NSButton buttonWithTitle:@"Dừng" target:self action:@selector(cancelJobAction:)];
             stopBtn.tag = (NSInteger)i;
             stopBtn.controlSize = NSControlSizeSmall;
@@ -828,9 +860,10 @@ static NSColor *TelegramBlue(void) {
         NSButton *finderBtn = [NSButton buttonWithTitle:@"Finder" target:self action:@selector(revealFileAction:)];
         finderBtn.tag = (NSInteger)i;
         finderBtn.controlSize = NSControlSizeSmall;
-        NSButton *delBtn = [NSButton buttonWithTitle:@"Xóa" target:self action:@selector(deleteFileAction:)];
+        NSButton *delBtn = [NSButton buttonWithTitle:@"Xóa vĩnh viễn" target:self action:@selector(deleteFileAction:)];
         delBtn.tag = (NSInteger)i;
         delBtn.controlSize = NSControlSizeSmall;
+        delBtn.hasDestructiveAction = YES;
 
         [row addArrangedSubview:thumb];
         [row addArrangedSubview:info];
@@ -905,6 +938,51 @@ static NSColor *TelegramBlue(void) {
     if (s.length == 0) return;
     NSString *cur = [self.urlsTextView.string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     self.urlsTextView.string = cur.length == 0 ? s : [NSString stringWithFormat:@"%@\n%@", cur, s];
+}
+
+- (void)enqueueOnly:(id)sender {
+    self.downloadErrorLabel.hidden = YES;
+    NSArray *lines = [self.urlsTextView.string componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSMutableArray *urls = [NSMutableArray array];
+    for (NSString *l in lines) {
+        NSString *t = [l stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length > 0) [urls addObject:t];
+    }
+    if (urls.count == 0) {
+        [self showDownloadError:@"Vui lòng dán ít nhất 1 link Telegram."];
+        return;
+    }
+    for (NSString *url in urls) {
+        NSString *jid = [[[NSUUID UUID] UUIDString] substringToIndex:8];
+        [self.jobs insertObject:[@{
+            @"id": jid, @"url": url, @"status": @"queued", @"message": @"Trong hàng chờ (chưa tải)",
+            @"progress": @0, @"downloaded": @0, @"total": @0, @"speed_bps": @0
+        } mutableCopy] atIndex:0];
+    }
+    self.urlsTextView.string = @"";
+    [self reloadJobsUI];
+}
+
+- (void)startQueuedJobs:(id)sender {
+    if (!self.authorized) {
+        [self openSetupSheet:nil];
+        return;
+    }
+    // Start in reverse order so oldest queued items start first
+    for (NSMutableDictionary *job in self.jobs.reverseObjectEnumerator) {
+        if ([job[@"status"] isEqualToString:@"queued"]) {
+            job[@"status"] = @"fetching";
+            job[@"message"] = @"Đang bắt đầu...";
+            [self sendCommand:@{@"cmd": @"download", @"id": job[@"id"], @"url": job[@"url"]}];
+        }
+    }
+    [self reloadJobsUI];
+}
+
+- (void)removeQueuedJobAction:(NSButton *)sender {
+    if (sender.tag < 0 || (NSUInteger)sender.tag >= self.jobs.count) return;
+    [self.jobs removeObjectAtIndex:(NSUInteger)sender.tag];
+    [self reloadJobsUI];
 }
 
 - (void)startDownload:(id)sender {
@@ -1039,8 +1117,27 @@ static NSColor *TelegramBlue(void) {
 
 - (void)deleteFileAction:(NSButton *)sender {
     if (sender.tag < 0 || (NSUInteger)sender.tag >= self.files.count) return;
-    NSString *name = self.files[sender.tag][@"name"];
-    [self sendCommand:@{@"cmd": @"delete_file", @"name": name}];
+    NSDictionary *f = self.files[sender.tag];
+    NSString *name = f[@"name"] ?: @"";
+    NSString *path = f[@"path"] ?: @"";
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleCritical;
+    alert.messageText = [NSString stringWithFormat:@"Xóa vĩnh viễn \"%@\"?", name];
+    alert.informativeText = @"File sẽ bị xóa tận gốc ngay lập tức và KHÔNG đi qua Thùng rác. Không thể hoàn tác.";
+    [alert addButtonWithTitle:@"Xóa vĩnh viễn"];
+    [alert addButtonWithTitle:@"Hủy"];
+    alert.buttons.firstObject.hasDestructiveAction = YES;
+
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse returnCode) {
+        if (returnCode == NSAlertFirstButtonReturn) {
+            if (path.length > 0) {
+                [self.thumbCache removeObjectForKey:path];
+                [self.metaCache removeObjectForKey:path];
+            }
+            [self sendCommand:@{@"cmd": @"delete_file", @"name": name}];
+        }
+    }];
 }
 
 #pragma mark - Setup / Login Sheet
