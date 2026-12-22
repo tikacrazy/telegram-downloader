@@ -64,7 +64,7 @@ def get_download_dir() -> Path:
 
 def get_filename_template() -> str:
     raw = os.getenv("FILENAME_TEMPLATE", "code").strip().lower() or "code"
-    return raw if raw in {"code", "smart", "original"} else "code"
+    return raw if raw in {"code", "smart"} else "code"
 
 
 def get_speed_mode() -> str:
@@ -177,18 +177,13 @@ def pick_filename(msg: Message, fallback_stem: str, source_label: str = "") -> s
     if not ext:
         ext = ".mp4"
 
-    if get_filename_template() == "code":
-        chan = sanitize_filename(source_label or "telegram")[:48]
-        return f"{chan}_{msg.id}{ext}"
-
     if get_filename_template() == "smart":
         date_str = msg.date.strftime("%Y%m%d") if getattr(msg, "date", None) else datetime.now().strftime("%Y%m%d")
         chan = sanitize_filename(source_label or "telegram")[:48]
         return f"{chan}_{date_str}_{msg.id}{ext}"
 
-    if original:
-        return sanitize_filename(original)
-    return f"{sanitize_filename(fallback_stem)}{ext}"
+    chan = sanitize_filename(source_label or "telegram")[:48]
+    return f"{chan}_{msg.id}{ext}"
 
 
 def unique_path(directory: Path, filename: str) -> Path:
@@ -317,7 +312,7 @@ class Worker:
 
     async def set_filename_template(self, template: str) -> None:
         mode = template.strip().lower()
-        if mode not in {"code", "smart", "original"}:
+        if mode not in {"code", "smart"}:
             raise ValueError("Chế độ đặt tên file không hợp lệ.")
         if not ENV_PATH.exists():
             ENV_PATH.write_text("", encoding="utf-8")
