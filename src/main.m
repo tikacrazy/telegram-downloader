@@ -26,8 +26,33 @@ static NSString *FormatDate(double ts) {
     return [f stringFromDate:d];
 }
 
+static NSColor *AccentBlue(void) {
+    return [NSColor controlAccentColor];
+}
+
+static NSImage *Symbol(NSString *name, NSString *desc) {
+    if (@available(macOS 11.0, *)) {
+        NSImage *img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:desc];
+        return img;
+    }
+    return nil;
+}
+
+static NSButton *MakeIconButton(NSString *title, NSString *symbolName, id target, SEL action, NSControlSize size) {
+    NSButton *btn = [NSButton buttonWithTitle:title target:target action:action];
+    btn.bezelStyle = NSBezelStyleRounded;
+    btn.controlSize = size;
+    NSImage *img = Symbol(symbolName, title);
+    if (img) {
+        btn.image = img;
+        btn.imagePosition = title.length > 0 ? NSImageLeading : NSImageOnly;
+        btn.imageHugsTitle = YES;
+    }
+    return btn;
+}
+
 static NSColor *TelegramBlue(void) {
-    return [NSColor colorWithCalibratedRed:0.16 green:0.60 blue:0.90 alpha:1.0];
+    return AccentBlue();
 }
 
 @interface FlippedView : NSView
@@ -77,6 +102,7 @@ static NSColor *TelegramBlue(void) {
 @property (copy) NSString *userHandle;
 @property (copy) NSString *downloadDir;
 @property (copy) NSString *filenameTemplate;
+@property (copy) NSString *speedMode;
 @property (strong) NSMutableArray<NSMutableDictionary *> *jobs;
 @property (strong) NSArray<NSDictionary *> *files;
 @property (strong) NSMutableDictionary<NSString *, NSImage *> *thumbCache;
@@ -92,11 +118,13 @@ static NSColor *TelegramBlue(void) {
 @property (strong) NSTextField *downloadErrorLabel;
 @property (strong) NSTextField *dirLabel;
 @property (strong) NSPopUpButton *namingPopUp;
+@property (strong) NSPopUpButton *speedPopUp;
 @property (strong) NSStackView *jobsStack;
 @property (strong) NSStackView *filesStack;
 @property (strong) NSButton *clearJobsButton;
 @property (strong) NSButton *cancelAllButton;
 @property (strong) NSButton *startQueueButton;
+@property (strong) NSButton *exportBackupButton;
 
 // Setup Sheet
 @property (strong) NSWindow *setupSheet;
@@ -125,6 +153,7 @@ static NSColor *TelegramBlue(void) {
     self.apiId = @"";
     self.downloadDir = @"";
     self.filenameTemplate = @"original";
+    self.speedMode = @"fast";
 
     NSString *bundleParent = [[[NSBundle mainBundle] bundleURL] URLByDeletingLastPathComponent].path;
     if ([[NSFileManager defaultManager] fileExistsAtPath:[bundleParent stringByAppendingPathComponent:@"cli_worker.py"]]) {
@@ -263,10 +292,8 @@ static NSColor *TelegramBlue(void) {
     subtitle.textColor = [NSColor secondaryLabelColor];
     [header addSubview:subtitle];
 
-    self.statusButton = [NSButton buttonWithTitle:@"● Đang kết nối..." target:self action:@selector(openSetupSheet:)];
+    self.statusButton = MakeIconButton(@"Đang kết nối...", @"circle.dotted", self, @selector(openSetupSheet:), NSControlSizeRegular);
     self.statusButton.translatesAutoresizingMaskIntoConstraints = NO;
-    self.statusButton.bezelStyle = NSBezelStyleRounded;
-    self.statusButton.controlSize = NSControlSizeRegular;
     [header addSubview:self.statusButton];
 
     NSBox *sep = [[NSBox alloc] init];
@@ -293,7 +320,7 @@ static NSColor *TelegramBlue(void) {
     [doc addSubview:mainStack];
 
     // --- Input Card ---
-    NSStackView *inputContent = [self makeCardInStack:mainStack title:@"Dán link video Telegram (mỗi dòng 1 link)"];
+    NSStackView *inputContent = [self makeCardInStack:mainStack title:@"Link video Telegram (mỗi dòng 1 link)" symbol:@"link"];
 
     NSScrollView *tvScroll = [[NSScrollView alloc] init];
     tvScroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -316,62 +343,90 @@ static NSColor *TelegramBlue(void) {
     self.downloadErrorLabel.hidden = YES;
     [inputContent addArrangedSubview:self.downloadErrorLabel];
 
+    // Row 1: primary actions
     NSStackView *btnRow = [[NSStackView alloc] init];
     btnRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    btnRow.spacing = 10;
-    NSButton *dlBtn = [NSButton buttonWithTitle:@"Tải ngay" target:self action:@selector(startDownload:)];
-    dlBtn.bezelStyle = NSBezelStyleRounded;
-    dlBtn.hasDestructiveAction = NO;
+    btnRow.spacing = 8;
+
+    NSButton *queueBtn = MakeIconButton(@"Thêm vào hàng chờ", @"plus.circle", self, @selector(enqueueOnly:), NSControlSizeRegular);
+    queueBtn.keyEquivalent = @"\r";
+    NSButton *dlBtn = MakeIconButton(@"Tải ngay", @"arrow.down.circle.fill", self, @selector(startDownload:), NSControlSizeRegular);
     if (@available(macOS 11.0, *)) {
         dlBtn.bezelColor = TelegramBlue();
     }
-    NSButton *queueBtn = [NSButton buttonWithTitle:@"Thêm vào hàng chờ" target:self action:@selector(enqueueOnly:)];
-    queueBtn.bezelStyle = NSBezelStyleRounded;
-    queueBtn.keyEquivalent = @"\r";
-    NSButton *pasteBtn = [NSButton buttonWithTitle:@"Dán Clipboard" target:self action:@selector(pasteClipboard:)];
-
-    self.namingPopUp = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [self.namingPopUp addItemsWithTitles:@[@"Tên gốc Telegram", @"Tên thông minh (Kênh_Ngày_ID)"]];
-    self.namingPopUp.target = self;
-    self.namingPopUp.action = @selector(namingChanged:);
-    self.namingPopUp.controlSize = NSControlSizeSmall;
+    NSButton *pasteBtn = MakeIconButton(@"Dán", @"doc.on.clipboard", self, @selector(pasteClipboard:), NSControlSizeRegular);
 
     NSView *spacer = [[NSView alloc] init];
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSButton *chooseDirBtn = [NSButton buttonWithTitle:@"Đổi thư mục" target:self action:@selector(chooseDownloadFolder:)];
-    NSButton *folderBtn = [NSButton buttonWithTitle:@"Mở thư mục" target:self action:@selector(openDownloadFolder:)];
+    NSButton *chooseDirBtn = MakeIconButton(@"Đổi thư mục", @"folder.badge.plus", self, @selector(chooseDownloadFolder:), NSControlSizeRegular);
+    NSButton *folderBtn = MakeIconButton(@"Mở thư mục", @"folder", self, @selector(openDownloadFolder:), NSControlSizeRegular);
+
     [btnRow addArrangedSubview:queueBtn];
     [btnRow addArrangedSubview:dlBtn];
     [btnRow addArrangedSubview:pasteBtn];
-    [btnRow addArrangedSubview:self.namingPopUp];
     [btnRow addArrangedSubview:spacer];
     [btnRow addArrangedSubview:chooseDirBtn];
     [btnRow addArrangedSubview:folderBtn];
     [inputContent addArrangedSubview:btnRow];
     [btnRow.widthAnchor constraintEqualToAnchor:inputContent.widthAnchor].active = YES;
 
+    // Row 2: options (naming + speed mode)
+    NSStackView *optRow = [[NSStackView alloc] init];
+    optRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    optRow.spacing = 10;
+
+    NSTextField *nameLbl = [NSTextField labelWithString:@"Đặt tên:"];
+    nameLbl.font = [NSFont systemFontOfSize:11.5];
+    nameLbl.textColor = [NSColor secondaryLabelColor];
+    self.namingPopUp = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.namingPopUp addItemsWithTitles:@[@"Tên gốc Telegram", @"Thông minh (Kênh_Ngày_ID)"]];
+    self.namingPopUp.target = self;
+    self.namingPopUp.action = @selector(namingChanged:);
+    self.namingPopUp.controlSize = NSControlSizeSmall;
+
+    NSTextField *spdLbl = [NSTextField labelWithString:@"Tốc độ tải:"];
+    spdLbl.font = [NSFont systemFontOfSize:11.5];
+    spdLbl.textColor = [NSColor secondaryLabelColor];
+    self.speedPopUp = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.speedPopUp addItemsWithTitles:@[@"Tiêu chuẩn (1 kết nối)", @"Nhanh (4 kết nối)", @"Tối đa (8 kết nối)"]];
+    [self.speedPopUp selectItemAtIndex:1];
+    self.speedPopUp.target = self;
+    self.speedPopUp.action = @selector(speedChanged:);
+    self.speedPopUp.controlSize = NSControlSizeSmall;
+
+    NSView *optSp = [[NSView alloc] init];
+    [optSp setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [optRow addArrangedSubview:nameLbl];
+    [optRow addArrangedSubview:self.namingPopUp];
+    [optRow addArrangedSubview:spdLbl];
+    [optRow addArrangedSubview:self.speedPopUp];
+    [optRow addArrangedSubview:optSp];
+    [inputContent addArrangedSubview:optRow];
+    [optRow.widthAnchor constraintEqualToAnchor:inputContent.widthAnchor].active = YES;
+
     // --- Jobs Card ---
-    NSStackView *jobsOuter = [self makeCardInStack:mainStack title:@"Tiến trình tải"];
+    NSStackView *jobsOuter = [self makeCardInStack:mainStack title:@"Hàng chờ & Tiến trình tải" symbol:@"tray.and.arrow.down"];
 
     NSStackView *jobsActionRow = [[NSStackView alloc] init];
     jobsActionRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     jobsActionRow.spacing = 8;
 
-    self.startQueueButton = [NSButton buttonWithTitle:@"Bắt đầu tải hàng chờ" target:self action:@selector(startQueuedJobs:)];
-    self.startQueueButton.controlSize = NSControlSizeSmall;
+    self.startQueueButton = MakeIconButton(@"Bắt đầu tải hàng chờ", @"play.fill", self, @selector(startQueuedJobs:), NSControlSizeSmall);
     self.startQueueButton.hidden = YES;
     if (@available(macOS 11.0, *)) {
         self.startQueueButton.bezelColor = TelegramBlue();
     }
     [jobsActionRow addArrangedSubview:self.startQueueButton];
 
-    self.cancelAllButton = [NSButton buttonWithTitle:@"Dừng tất cả" target:self action:@selector(cancelAllJobs:)];
-    self.cancelAllButton.controlSize = NSControlSizeSmall;
+    self.cancelAllButton = MakeIconButton(@"Dừng tất cả", @"stop.fill", self, @selector(cancelAllJobs:), NSControlSizeSmall);
     self.cancelAllButton.hidden = YES;
     [jobsActionRow addArrangedSubview:self.cancelAllButton];
 
-    self.clearJobsButton = [NSButton buttonWithTitle:@"Xóa lịch sử xong" target:self action:@selector(clearFinishedJobs:)];
-    self.clearJobsButton.controlSize = NSControlSizeSmall;
+    self.exportBackupButton = MakeIconButton(@"Xuất backup link", @"square.and.arrow.down", self, @selector(exportLinksBackup:), NSControlSizeSmall);
+    self.exportBackupButton.hidden = YES;
+    [jobsActionRow addArrangedSubview:self.exportBackupButton];
+
+    self.clearJobsButton = MakeIconButton(@"Xóa lịch sử xong", @"trash", self, @selector(clearFinishedJobs:), NSControlSizeSmall);
     self.clearJobsButton.hidden = YES;
     [jobsActionRow addArrangedSubview:self.clearJobsButton];
 
@@ -386,7 +441,7 @@ static NSColor *TelegramBlue(void) {
     [self.jobsStack.widthAnchor constraintEqualToAnchor:jobsOuter.widthAnchor].active = YES;
 
     // --- Files Card ---
-    NSStackView *filesOuter = [self makeCardInStack:mainStack title:@"Video đã tải"];
+    NSStackView *filesOuter = [self makeCardInStack:mainStack title:@"Video đã tải" symbol:@"film"];
 
     self.dirLabel = [NSTextField labelWithString:@""];
     self.dirLabel.font = [NSFont systemFontOfSize:11];
@@ -447,7 +502,7 @@ static NSColor *TelegramBlue(void) {
     [NSApp activateIgnoringOtherApps:YES];
 }
 
-- (NSStackView *)makeCardInStack:(NSStackView *)parent title:(NSString *)title {
+- (NSStackView *)makeCardInStack:(NSStackView *)parent title:(NSString *)title symbol:(NSString *)symbolName {
     CardView *card = [[CardView alloc] init];
     NSStackView *inner = [[NSStackView alloc] init];
     inner.orientation = NSUserInterfaceLayoutOrientationVertical;
@@ -456,9 +511,24 @@ static NSColor *TelegramBlue(void) {
     inner.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:inner];
 
+    NSStackView *hdrRow = [[NSStackView alloc] init];
+    hdrRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    hdrRow.alignment = NSLayoutAttributeCenterY;
+    hdrRow.spacing = 6;
+    NSImage *icon = Symbol(symbolName, title);
+    if (icon) {
+        NSImageView *iv = [[NSImageView alloc] init];
+        iv.image = icon;
+        iv.contentTintColor = TelegramBlue();
+        iv.translatesAutoresizingMaskIntoConstraints = NO;
+        [iv.widthAnchor constraintEqualToConstant:15].active = YES;
+        [iv.heightAnchor constraintEqualToConstant:15].active = YES;
+        [hdrRow addArrangedSubview:iv];
+    }
     NSTextField *titleLabel = [NSTextField labelWithString:title];
     titleLabel.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-    [inner addArrangedSubview:titleLabel];
+    [hdrRow addArrangedSubview:titleLabel];
+    [inner addArrangedSubview:hdrRow];
 
     [NSLayoutConstraint activateConstraints:@[
         [inner.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
@@ -581,13 +651,25 @@ static NSColor *TelegramBlue(void) {
             self.userName = @"";
             self.userHandle = @"";
         }
+        NSString *spd = obj[@"speed_mode"];
+        if ([spd isKindOfClass:[NSString class]] && spd.length > 0) {
+            self.speedMode = spd;
+            if (self.speedPopUp) {
+                NSInteger idx = [spd isEqualToString:@"standard"] ? 0 : ([spd isEqualToString:@"max"] ? 2 : 1);
+                [self.speedPopUp selectItemAtIndex:idx];
+            }
+        }
         if (self.authorized) {
             self.codeSent = NO;
             self.needsPassword = NO;
-            NSString *label = self.userHandle.length > 0 ? [NSString stringWithFormat:@"🟢 @%@", self.userHandle] : [NSString stringWithFormat:@"🟢 %@", self.userName];
+            NSString *label = self.userHandle.length > 0 ? [NSString stringWithFormat:@"@%@", self.userHandle] : self.userName;
             self.statusButton.title = label;
+            self.statusButton.image = Symbol(@"checkmark.circle.fill", @"Đã kết nối");
+            self.statusButton.contentTintColor = [NSColor systemGreenColor];
         } else {
-            self.statusButton.title = self.configured ? @"🟠 Chưa đăng nhập" : @"🟠 Cài đặt Telegram";
+            self.statusButton.title = self.configured ? @"Chưa đăng nhập" : @"Cài đặt Telegram";
+            self.statusButton.image = Symbol(@"exclamationmark.circle.fill", @"Chưa đăng nhập");
+            self.statusButton.contentTintColor = [NSColor systemOrangeColor];
         }
         [self refreshSetupSheetState];
         if (firstLoad && !self.authorized) {
@@ -632,7 +714,21 @@ static NSColor *TelegramBlue(void) {
         existing[@"downloaded"] = obj[@"downloaded"] ?: @0;
         existing[@"total"] = obj[@"total"] ?: @0;
         existing[@"speed_bps"] = obj[@"speed_bps"] ?: @0;
+        NSString *st = existing[@"status"];
+        if ([st isEqualToString:@"done"] || [st isEqualToString:@"error"] || [st isEqualToString:@"cancelled"]) {
+            [self persistJobs];
+        }
         [self reloadJobsUI];
+    } else if ([type isEqualToString:@"history"]) {
+        NSArray *list = obj[@"jobs"];
+        if ([list isKindOfClass:[NSArray class]] && self.jobs.count == 0) {
+            for (NSDictionary *item in list) {
+                if ([item isKindOfClass:[NSDictionary class]]) {
+                    [self.jobs addObject:[item mutableCopy]];
+                }
+            }
+            [self reloadJobsUI];
+        }
     } else if ([type isEqualToString:@"files"]) {
         NSString *dir = obj[@"download_dir"];
         if ([dir isKindOfClass:[NSString class]]) {
@@ -676,6 +772,7 @@ static NSColor *TelegramBlue(void) {
         self.startQueueButton.title = [NSString stringWithFormat:@"Bắt đầu tải hàng chờ (%ld)", (long)queuedCount];
     }
     self.cancelAllButton.hidden = !hasActive;
+    self.exportBackupButton.hidden = (self.jobs.count == 0);
     self.clearJobsButton.hidden = (self.jobs.count == 0);
     if (self.jobs.count == 0) {
         NSTextField *empty = [NSTextField labelWithString:@"Chưa có tác vụ tải nào."];
@@ -739,23 +836,19 @@ static NSColor *TelegramBlue(void) {
         [top addArrangedSubview:sp];
         [top addArrangedSubview:pctLabel];
         if (isQueued) {
-            NSButton *startOneBtn = [NSButton buttonWithTitle:@"Tải" target:self action:@selector(retryJobAction:)];
+            NSButton *startOneBtn = MakeIconButton(@"Tải", @"play.fill", self, @selector(retryJobAction:), NSControlSizeSmall);
             startOneBtn.tag = (NSInteger)i;
-            startOneBtn.controlSize = NSControlSizeSmall;
-            NSButton *removeBtn = [NSButton buttonWithTitle:@"Xóa" target:self action:@selector(removeQueuedJobAction:)];
+            NSButton *removeBtn = MakeIconButton(@"Xóa", @"xmark", self, @selector(removeQueuedJobAction:), NSControlSizeSmall);
             removeBtn.tag = (NSInteger)i;
-            removeBtn.controlSize = NSControlSizeSmall;
             [top addArrangedSubview:startOneBtn];
             [top addArrangedSubview:removeBtn];
         } else if (isActive) {
-            NSButton *stopBtn = [NSButton buttonWithTitle:@"Dừng" target:self action:@selector(cancelJobAction:)];
+            NSButton *stopBtn = MakeIconButton(@"Dừng", @"stop.fill", self, @selector(cancelJobAction:), NSControlSizeSmall);
             stopBtn.tag = (NSInteger)i;
-            stopBtn.controlSize = NSControlSizeSmall;
             [top addArrangedSubview:stopBtn];
         } else if ([status isEqualToString:@"error"] || [status isEqualToString:@"cancelled"]) {
-            NSButton *retryBtn = [NSButton buttonWithTitle:@"Thử lại" target:self action:@selector(retryJobAction:)];
+            NSButton *retryBtn = MakeIconButton(@"Thử lại", @"arrow.clockwise", self, @selector(retryJobAction:), NSControlSizeSmall);
             retryBtn.tag = (NSInteger)i;
-            retryBtn.controlSize = NSControlSizeSmall;
             [top addArrangedSubview:retryBtn];
         }
         [row addArrangedSubview:top];
@@ -848,21 +941,17 @@ static NSColor *TelegramBlue(void) {
         NSView *sp = [[NSView alloc] init];
         [sp setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-        NSButton *openBtn = [NSButton buttonWithTitle:@"Xem" target:self action:@selector(openFileAction:)];
-        openBtn.tag = (NSInteger)i;
-        openBtn.controlSize = NSControlSizeSmall;
-        NSButton *airdropBtn = [NSButton buttonWithTitle:@"AirDrop" target:self action:@selector(airdropFileAction:)];
+        NSButton *airdropBtn = MakeIconButton(@"AirDrop", @"square.and.arrow.up", self, @selector(airdropFileAction:), NSControlSizeSmall);
         airdropBtn.tag = (NSInteger)i;
-        airdropBtn.controlSize = NSControlSizeSmall;
         if (@available(macOS 11.0, *)) {
             airdropBtn.bezelColor = TelegramBlue();
         }
-        NSButton *finderBtn = [NSButton buttonWithTitle:@"Finder" target:self action:@selector(revealFileAction:)];
+        NSButton *openBtn = MakeIconButton(@"Xem", @"play.fill", self, @selector(openFileAction:), NSControlSizeSmall);
+        openBtn.tag = (NSInteger)i;
+        NSButton *finderBtn = MakeIconButton(@"Finder", @"folder", self, @selector(revealFileAction:), NSControlSizeSmall);
         finderBtn.tag = (NSInteger)i;
-        finderBtn.controlSize = NSControlSizeSmall;
-        NSButton *delBtn = [NSButton buttonWithTitle:@"Xóa vĩnh viễn" target:self action:@selector(deleteFileAction:)];
+        NSButton *delBtn = MakeIconButton(@"Xóa vĩnh viễn", @"trash", self, @selector(deleteFileAction:), NSControlSizeSmall);
         delBtn.tag = (NSInteger)i;
-        delBtn.controlSize = NSControlSizeSmall;
         delBtn.hasDestructiveAction = YES;
 
         [row addArrangedSubview:thumb];
@@ -940,6 +1029,36 @@ static NSColor *TelegramBlue(void) {
     self.urlsTextView.string = cur.length == 0 ? s : [NSString stringWithFormat:@"%@\n%@", cur, s];
 }
 
+- (void)persistJobs {
+    [self sendCommand:@{@"cmd": @"save_jobs", @"jobs": self.jobs}];
+}
+
+- (void)speedChanged:(NSPopUpButton *)sender {
+    NSInteger idx = sender.indexOfSelectedItem;
+    NSString *mode = (idx == 0) ? @"standard" : ((idx == 2) ? @"max" : @"fast");
+    self.speedMode = mode;
+    [self sendCommand:@{@"cmd": @"set_speed_mode", @"mode": mode}];
+}
+
+- (void)exportLinksBackup:(id)sender {
+    NSMutableArray *urls = [NSMutableArray array];
+    for (NSDictionary *j in self.jobs) {
+        NSString *u = j[@"url"];
+        if (u.length > 0) [urls addObject:u];
+    }
+    if (urls.count == 0) return;
+
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.nameFieldStringValue = @"telegram_links_backup.txt";
+    panel.title = @"Xuất backup danh sách link";
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+        if (result == NSModalResponseOK && panel.URL) {
+            NSString *content = [urls componentsJoinedByString:@"\n"];
+            [content writeToURL:panel.URL atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+    }];
+}
+
 - (void)enqueueOnly:(id)sender {
     self.downloadErrorLabel.hidden = YES;
     NSArray *lines = [self.urlsTextView.string componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
@@ -960,6 +1079,7 @@ static NSColor *TelegramBlue(void) {
         } mutableCopy] atIndex:0];
     }
     self.urlsTextView.string = @"";
+    [self persistJobs];
     [self reloadJobsUI];
 }
 
@@ -976,12 +1096,14 @@ static NSColor *TelegramBlue(void) {
             [self sendCommand:@{@"cmd": @"download", @"id": job[@"id"], @"url": job[@"url"]}];
         }
     }
+    [self persistJobs];
     [self reloadJobsUI];
 }
 
 - (void)removeQueuedJobAction:(NSButton *)sender {
     if (sender.tag < 0 || (NSUInteger)sender.tag >= self.jobs.count) return;
     [self.jobs removeObjectAtIndex:(NSUInteger)sender.tag];
+    [self persistJobs];
     [self reloadJobsUI];
 }
 
@@ -1010,6 +1132,7 @@ static NSColor *TelegramBlue(void) {
         [self sendCommand:@{@"cmd": @"download", @"id": jid, @"url": url}];
     }
     self.urlsTextView.string = @"";
+    [self persistJobs];
     [self reloadJobsUI];
 }
 
@@ -1043,6 +1166,7 @@ static NSColor *TelegramBlue(void) {
         return [s isEqualToString:@"done"] || [s isEqualToString:@"error"] || [s isEqualToString:@"cancelled"];
     }];
     [self.jobs removeObjectsAtIndexes:idx];
+    [self persistJobs];
     [self reloadJobsUI];
 }
 

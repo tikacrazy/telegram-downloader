@@ -30,10 +30,12 @@ from telethon.errors import (
 )
 from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo, Message
 
+from fast_download import parallel_download_message
 from link_parser import TelegramLink, parse_telegram_link
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / ".env"
+QUEUE_BACKUP_PATH = BASE_DIR / "queue_backup.json"
 
 load_dotenv(ENV_PATH)
 
@@ -63,6 +65,68 @@ def get_download_dir() -> Path:
 def get_filename_template() -> str:
     raw = os.getenv("FILENAME_TEMPLATE", "original").strip() or "original"
     return raw if raw in {"original", "smart"} else "original"
+
+
+def get_speed_mode() -> str:
+    raw = os.getenv("SPEED_MODE", "fast").strip().lower() or "fast"
+    return raw if raw in {"standard", "fast", "max"} else "fast"
+
+
+def speed_connections(mode: str) -> int:
+    return {"standard": 1, "fast": 4, "max": 8}.get(mode, 4)
+
+
+def load_queue_backup() -> List[Dict[str, Any]]:
+    if not QUEUE_BACKUP_PATH.exists():
+        return []
+    try:
+        data = json.loads(QUEUE_BACKUP_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            return []
+        restored: List[Dict[str, Any]] = []
+        for item in data:
+            if not isinstance(item, dict) or not item.get("url"):
+                continue
+            status = item.get("status", "queued")
+            if status in {"fetching", "downloading"}:
+                status = "queued"
+                msg = "Chờ tải tiếp (đã khôi phục)"
+            else:
+                msg = item.get("message", "")
+            restored.append({
+                "id": str(item.get("id") or uuid.uuid4().hex[:8]),
+                "url": str(item.get("url")),
+                "status": status,
+                "message": msg,
+                "progress": 100.0 if status == "done" else 0.0,
+                "downloaded": int(item.get("downloaded") or 0),
+                "total": int(item.get("total") or 0),
+                "speed_bps": 0.0,
+            })
+        return restored
+    except Exception:
+        return []
+
+
+def save_queue_backup(jobs: List[Dict[str, Any]]) -> None:
+    try:
+        clean = [
+            {
+                "id": str(j.get("id", "")),
+                "url": str(j.get("url", "")),
+                "status": str(j.get("status", "queued")),
+                "message": str(j.get("message", "")),
+                "progress": float(j.get("progress") or 0.0),
+                "downloaded": int(j.get("downloaded") or 0),
+                "total": int(j.get("total") or 0),
+            }
+            for j in jobs
+            if isinstance(j, dict) and j.get("url")
+        ]
+        QUEUE_BACKUP_PATH.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+        secure_file_perms(QUEUE_BACKUP_PATH)
+    except Exception:
+        pass
 
 
 def get_session_path() -> Path:
@@ -196,6 +260,7 @@ class Worker:
             "user": user_info,
             "download_dir": str(get_download_dir()),
             "filename_template": get_filename_template(),
+            "speed_mode": get_speed_mode(),
             "error": error,
         }
 
@@ -203,7 +268,7 @@ class Worker:
         download_dir = get_download_dir()
         files = []
         for p in download_dir.iterdir():
-            if p.is_file() and not p.name.startswith("."):
+            if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".part"):
                 stat = p.stat()
                 files.append({
                     "name": p.name,
@@ -254,6 +319,17 @@ class Worker:
         set_key(str(ENV_PATH), "FILENAME_TEMPLATE", mode)
         secure_file_perms(ENV_PATH)
         os.environ["FILENAME_TEMPLATE"] = mode
+        emit(await self.status())
+
+    async def set_speed_mode(self, mode: str) -> None:
+        m = mode.strip().lower()
+        if m not in {"standard", "fast", "max"}:
+            raise ValueError("Chế độ tốc độ không hợp lệ.")
+        if not ENV_PATH.exists():
+            ENV_PATH.write_text("", encoding="utf-8")
+        set_key(str(ENV_PATH), "SPEED_MODE", m)
+        secure_file_perms(ENV_PATH)
+        os.environ["SPEED_MODE"] = m
         emit(await self.status())
 
     async def send_code(self, phone: str) -> None:
@@ -387,10 +463,27 @@ class Worker:
             download_dir = get_download_dir()
             total_files = len(messages)
 
+            mode = get_speed_mode()
+            conns = speed_connections(mode)
+            skipped = 0
+
             for idx, msg in enumerate(messages, start=1):
                 filename = pick_filename(msg, f"{source_label}_{msg.id}", source_label=source_label)
-                target = unique_path(download_dir, filename)
-                self._partial_files[job_id] = target
+                final_target = download_dir / filename
+                expected_size = int(msg.document.size or 0) if msg.document else 0
+
+                # Skip duplicate if destination already exists with the same size
+                if expected_size > 0 and final_target.exists() and final_target.stat().st_size == expected_size:
+                    skipped += 1
+                    pct = idx / total_files * 100.0
+                    emit_job("downloading", f"Đã có sẵn (bỏ qua trùng): {final_target.name}", pct, expected_size, expected_size, 0.0)
+                    continue
+
+                if final_target.exists():
+                    final_target = unique_path(download_dir, filename)
+
+                part_target = final_target.with_name(final_target.name + ".part")
+                self._partial_files[job_id] = part_target
                 start_time = time.time()
                 last_update = 0.0
 
@@ -403,15 +496,40 @@ class Worker:
                     elapsed = max(now - start_time, 0.001)
                     file_pct = (current / total * 100.0) if total else 0.0
                     pct = ((idx - 1) + file_pct / 100.0) / total_files * 100.0
-                    label = f"Đang tải ({idx}/{total_files}): {target.name}" if total_files > 1 else f"Đang tải: {target.name}"
+                    tag = f" ({conns}x)" if conns > 1 else ""
+                    label = f"Đang tải ({idx}/{total_files}){tag}: {final_target.name}" if total_files > 1 else f"Đang tải{tag}: {final_target.name}"
                     emit_job("downloading", label, pct, current, total, current / elapsed)
 
-                saved_str = await client.download_media(msg, file=str(target), progress_callback=progress_cb)
-                self._partial_files.pop(job_id, None)
-                if not saved_str:
-                    raise ValueError("Telegram không trả về dữ liệu video.")
+                saved_path: Optional[Path] = None
+                if conns > 1:
+                    saved_path = await parallel_download_message(
+                        client,
+                        msg,
+                        part_target,
+                        connections=conns,
+                        progress_callback=progress_cb,
+                    )
+                    if saved_path is None and part_target.exists():
+                        try:
+                            part_target.unlink()
+                        except Exception:
+                            pass
 
-            emit_job("done", f"Hoàn tất! Đã tải {total_files} video.", 100.0)
+                if saved_path is None:
+                    saved_str = await client.download_media(msg, file=str(part_target), progress_callback=progress_cb)
+                    if not saved_str:
+                        raise ValueError("Telegram không trả về dữ liệu video.")
+                    saved_path = Path(saved_str)
+
+                saved_path.replace(final_target)
+                self._partial_files.pop(job_id, None)
+
+            if skipped == total_files:
+                emit_job("done", f"Đã có sẵn {skipped} video (bỏ qua trùng).", 100.0)
+            elif skipped > 0:
+                emit_job("done", f"Xong! Tải {total_files - skipped}, bỏ qua trùng {skipped}.", 100.0)
+            else:
+                emit_job("done", f"Hoàn tất! Đã tải {total_files} video.", 100.0)
             emit({"type": "files", "download_dir": str(download_dir), "files": self.list_files()})
         except asyncio.CancelledError:
             partial = self._partial_files.pop(job_id, None)
@@ -451,6 +569,12 @@ class Worker:
                 await self.set_download_dir(str(req.get("path", "")))
             elif cmd == "set_filename_template":
                 await self.set_filename_template(str(req.get("template", "original")))
+            elif cmd == "set_speed_mode":
+                await self.set_speed_mode(str(req.get("mode", "fast")))
+            elif cmd == "save_jobs":
+                jobs = req.get("jobs", [])
+                if isinstance(jobs, list):
+                    save_queue_backup(jobs)
             elif cmd == "send_code":
                 await self.send_code(req.get("phone", ""))
             elif cmd == "verify_code":
@@ -493,6 +617,7 @@ async def main() -> None:
     worker = Worker()
     emit(await worker.status())
     emit({"type": "files", "download_dir": str(get_download_dir()), "files": worker.list_files()})
+    emit({"type": "history", "jobs": load_queue_backup()})
 
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader()
