@@ -152,7 +152,7 @@ static NSColor *TelegramBlue(void) {
     self.metaLoading = [NSMutableSet set];
     self.apiId = @"";
     self.downloadDir = @"";
-    self.filenameTemplate = @"original";
+    self.filenameTemplate = @"code";
     self.speedMode = @"fast";
 
     NSString *bundleParent = [[[NSBundle mainBundle] bundleURL] URLByDeletingLastPathComponent].path;
@@ -379,7 +379,7 @@ static NSColor *TelegramBlue(void) {
     nameLbl.font = [NSFont systemFontOfSize:11.5];
     nameLbl.textColor = [NSColor secondaryLabelColor];
     self.namingPopUp = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [self.namingPopUp addItemsWithTitles:@[@"Tên gốc Telegram", @"Thông minh (Kênh_Ngày_ID)"]];
+    [self.namingPopUp addItemsWithTitles:@[@"Kênh + mã ID (mặc định)", @"Kênh + ngày + ID", @"Tên gốc Telegram"]];
     self.namingPopUp.target = self;
     self.namingPopUp.action = @selector(namingChanged:);
     self.namingPopUp.controlSize = NSControlSizeSmall;
@@ -640,7 +640,8 @@ static NSColor *TelegramBlue(void) {
         if ([tmpl isKindOfClass:[NSString class]] && tmpl.length > 0) {
             self.filenameTemplate = tmpl;
             if (self.namingPopUp) {
-                [self.namingPopUp selectItemAtIndex:([tmpl isEqualToString:@"smart"] ? 1 : 0)];
+                NSInteger tIdx = [tmpl isEqualToString:@"original"] ? 2 : ([tmpl isEqualToString:@"smart"] ? 1 : 0);
+                [self.namingPopUp selectItemAtIndex:tIdx];
             }
         }
         NSDictionary *u = obj[@"user"];
@@ -739,7 +740,8 @@ static NSColor *TelegramBlue(void) {
         if ([tmpl isKindOfClass:[NSString class]] && tmpl.length > 0) {
             self.filenameTemplate = tmpl;
             if (self.namingPopUp) {
-                [self.namingPopUp selectItemAtIndex:([tmpl isEqualToString:@"smart"] ? 1 : 0)];
+                NSInteger tIdx = [tmpl isEqualToString:@"original"] ? 2 : ([tmpl isEqualToString:@"smart"] ? 1 : 0);
+                [self.namingPopUp selectItemAtIndex:tIdx];
             }
         }
         NSArray *list = obj[@"files"];
@@ -1171,7 +1173,8 @@ static NSColor *TelegramBlue(void) {
 }
 
 - (void)namingChanged:(NSPopUpButton *)sender {
-    NSString *mode = (sender.indexOfSelectedItem == 1) ? @"smart" : @"original";
+    NSInteger idx = sender.indexOfSelectedItem;
+    NSString *mode = (idx == 2) ? @"original" : ((idx == 1) ? @"smart" : @"code");
     self.filenameTemplate = mode;
     [self sendCommand:@{@"cmd": @"set_filename_template", @"template": mode}];
 }

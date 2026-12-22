@@ -13,6 +13,7 @@ secrets.*
 # Downloads & runtime data
 downloads/
 queue_backup.json
+*_backup.txt
 downloads_backup.txt
 *.part
 *.mp4

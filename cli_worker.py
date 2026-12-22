@@ -63,8 +63,8 @@ def get_download_dir() -> Path:
 
 
 def get_filename_template() -> str:
-    raw = os.getenv("FILENAME_TEMPLATE", "original").strip() or "original"
-    return raw if raw in {"original", "smart"} else "original"
+    raw = os.getenv("FILENAME_TEMPLATE", "code").strip().lower() or "code"
+    return raw if raw in {"code", "smart", "original"} else "code"
 
 
 def get_speed_mode() -> str:
@@ -177,6 +177,10 @@ def pick_filename(msg: Message, fallback_stem: str, source_label: str = "") -> s
     if not ext:
         ext = ".mp4"
 
+    if get_filename_template() == "code":
+        chan = sanitize_filename(source_label or "telegram")[:48]
+        return f"{chan}_{msg.id}{ext}"
+
     if get_filename_template() == "smart":
         date_str = msg.date.strftime("%Y%m%d") if getattr(msg, "date", None) else datetime.now().strftime("%Y%m%d")
         chan = sanitize_filename(source_label or "telegram")[:48]
@@ -209,6 +213,7 @@ class Worker:
         self._awaiting_password: bool = False
         self._tasks: Dict[str, asyncio.Task] = {}
         self._partial_files: Dict[str, Path] = {}
+        self._inflight_targets: set[str] = set()
 
     async def ensure_client(self, force_recreate: bool = False) -> TelegramClient:
         api_id, api_hash = get_credentials()
@@ -312,7 +317,7 @@ class Worker:
 
     async def set_filename_template(self, template: str) -> None:
         mode = template.strip().lower()
-        if mode not in {"original", "smart"}:
+        if mode not in {"code", "smart", "original"}:
             raise ValueError("Chế độ đặt tên file không hợp lệ.")
         if not ENV_PATH.exists():
             ENV_PATH.write_text("", encoding="utf-8")
@@ -423,17 +428,8 @@ class Worker:
         if not msg:
             raise ValueError(f"Không tìm thấy tin nhắn #{parsed.message_id}.")
 
-        if not parsed.single and msg.grouped_id:
-            nearby_ids = list(range(max(1, msg.id - 10), msg.id + 11))
-            nearby = await client.get_messages(entity, ids=nearby_ids)
-            group_msgs = [
-                m for m in nearby
-                if m and m.grouped_id == msg.grouped_id and is_video_message(m)
-            ]
-            group_msgs.sort(key=lambda m: m.id)
-            if group_msgs:
-                return source_label, group_msgs
-
+        # Download ONLY the exact message requested by the link so pasting
+        # multiple links from the same album never duplicates videos.
         if not is_video_message(msg):
             raise ValueError("Tin nhắn này không chứa video.")
         return source_label, [msg]
@@ -471,6 +467,13 @@ class Worker:
                 filename = pick_filename(msg, f"{source_label}_{msg.id}", source_label=source_label)
                 final_target = download_dir / filename
                 expected_size = int(msg.document.size or 0) if msg.document else 0
+                dedupe_key = str(final_target.resolve())
+
+                # Skip duplicate if already being downloaded right now
+                if dedupe_key in self._inflight_targets:
+                    skipped += 1
+                    emit_job("downloading", f"Đang tải ở tác vụ khác (bỏ qua trùng): {final_target.name}", 100.0, 0, 0, 0.0)
+                    continue
 
                 # Skip duplicate if destination already exists with the same size
                 if expected_size > 0 and final_target.exists() and final_target.stat().st_size == expected_size:
@@ -481,7 +484,9 @@ class Worker:
 
                 if final_target.exists():
                     final_target = unique_path(download_dir, filename)
+                    dedupe_key = str(final_target.resolve())
 
+                self._inflight_targets.add(dedupe_key)
                 part_target = final_target.with_name(final_target.name + ".part")
                 self._partial_files[job_id] = part_target
                 start_time = time.time()
@@ -500,29 +505,32 @@ class Worker:
                     label = f"Đang tải ({idx}/{total_files}){tag}: {final_target.name}" if total_files > 1 else f"Đang tải{tag}: {final_target.name}"
                     emit_job("downloading", label, pct, current, total, current / elapsed)
 
-                saved_path: Optional[Path] = None
-                if conns > 1:
-                    saved_path = await parallel_download_message(
-                        client,
-                        msg,
-                        part_target,
-                        connections=conns,
-                        progress_callback=progress_cb,
-                    )
-                    if saved_path is None and part_target.exists():
-                        try:
-                            part_target.unlink()
-                        except Exception:
-                            pass
+                try:
+                    saved_path: Optional[Path] = None
+                    if conns > 1:
+                        saved_path = await parallel_download_message(
+                            client,
+                            msg,
+                            part_target,
+                            connections=conns,
+                            progress_callback=progress_cb,
+                        )
+                        if saved_path is None and part_target.exists():
+                            try:
+                                part_target.unlink()
+                            except Exception:
+                                pass
 
-                if saved_path is None:
-                    saved_str = await client.download_media(msg, file=str(part_target), progress_callback=progress_cb)
-                    if not saved_str:
-                        raise ValueError("Telegram không trả về dữ liệu video.")
-                    saved_path = Path(saved_str)
+                    if saved_path is None:
+                        saved_str = await client.download_media(msg, file=str(part_target), progress_callback=progress_cb)
+                        if not saved_str:
+                            raise ValueError("Telegram không trả về dữ liệu video.")
+                        saved_path = Path(saved_str)
 
-                saved_path.replace(final_target)
-                self._partial_files.pop(job_id, None)
+                    saved_path.replace(final_target)
+                    self._partial_files.pop(job_id, None)
+                finally:
+                    self._inflight_targets.discard(dedupe_key)
 
             if skipped == total_files:
                 emit_job("done", f"Đã có sẵn {skipped} video (bỏ qua trùng).", 100.0)
