@@ -600,6 +600,15 @@ class Worker:
                 if target.parent == download_dir and target.exists() and target.is_file():
                     target.unlink()
                 emit({"type": "files", "download_dir": str(download_dir), "files": self.list_files()})
+            elif cmd == "delete_all_files":
+                download_dir = get_download_dir().resolve()
+                for p in list(download_dir.iterdir()):
+                    if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".part"):
+                        try:
+                            p.unlink()
+                        except Exception:
+                            pass
+                emit({"type": "files", "download_dir": str(download_dir), "files": self.list_files()})
             elif cmd == "quit":
                 await self.shutdown()
                 sys.exit(0)

@@ -125,6 +125,7 @@ static NSColor *TelegramBlue(void) {
 @property (strong) NSButton *cancelAllButton;
 @property (strong) NSButton *startQueueButton;
 @property (strong) NSButton *exportBackupButton;
+@property (strong) NSButton *deleteAllFilesButton;
 
 // Setup Sheet
 @property (strong) NSWindow *setupSheet;
@@ -443,11 +444,28 @@ static NSColor *TelegramBlue(void) {
     // --- Files Card ---
     NSStackView *filesOuter = [self makeCardInStack:mainStack title:@"Video đã tải" symbol:@"film"];
 
+    NSStackView *filesMetaRow = [[NSStackView alloc] init];
+    filesMetaRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    filesMetaRow.alignment = NSLayoutAttributeCenterY;
+    filesMetaRow.spacing = 8;
+
     self.dirLabel = [NSTextField labelWithString:@""];
     self.dirLabel.font = [NSFont systemFontOfSize:11];
     self.dirLabel.textColor = [NSColor secondaryLabelColor];
     self.dirLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    [filesOuter addArrangedSubview:self.dirLabel];
+
+    NSView *filesSp = [[NSView alloc] init];
+    [filesSp setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    self.deleteAllFilesButton = MakeIconButton(@"Xóa vĩnh viễn tất cả", @"trash.fill", self, @selector(deleteAllFilesAction:), NSControlSizeSmall);
+    self.deleteAllFilesButton.hasDestructiveAction = YES;
+    self.deleteAllFilesButton.hidden = YES;
+
+    [filesMetaRow addArrangedSubview:self.dirLabel];
+    [filesMetaRow addArrangedSubview:filesSp];
+    [filesMetaRow addArrangedSubview:self.deleteAllFilesButton];
+    [filesOuter addArrangedSubview:filesMetaRow];
+    [filesMetaRow.widthAnchor constraintEqualToAnchor:filesOuter.widthAnchor].active = YES;
 
     self.filesStack = [[NSStackView alloc] init];
     self.filesStack.orientation = NSUserInterfaceLayoutOrientationVertical;
@@ -886,6 +904,10 @@ static NSColor *TelegramBlue(void) {
         [self.filesStack removeArrangedSubview:v];
         [v removeFromSuperview];
     }
+    self.deleteAllFilesButton.hidden = (self.files.count == 0);
+    if (self.files.count > 0) {
+        self.deleteAllFilesButton.title = [NSString stringWithFormat:@"Xóa vĩnh viễn tất cả (%lu)", (unsigned long)self.files.count];
+    }
     if (self.files.count == 0) {
         NSTextField *empty = [NSTextField labelWithString:@"Chưa có video nào trong thư mục tải."];
         empty.textColor = [NSColor secondaryLabelColor];
@@ -1239,6 +1261,25 @@ static NSColor *TelegramBlue(void) {
     if (sender.tag < 0 || (NSUInteger)sender.tag >= self.files.count) return;
     NSString *path = self.files[sender.tag][@"path"];
     [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
+}
+
+- (void)deleteAllFilesAction:(id)sender {
+    if (self.files.count == 0) return;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleCritical;
+    alert.messageText = [NSString stringWithFormat:@"Xóa vĩnh viễn tất cả %lu file?", (unsigned long)self.files.count];
+    alert.informativeText = @"Toàn bộ video trong danh sách sẽ bị xóa tận gốc ngay lập tức và KHÔNG đi qua Thùng rác. Không thể hoàn tác.";
+    [alert addButtonWithTitle:@"Xóa vĩnh viễn tất cả"];
+    [alert addButtonWithTitle:@"Hủy"];
+    alert.buttons.firstObject.hasDestructiveAction = YES;
+
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse returnCode) {
+        if (returnCode == NSAlertFirstButtonReturn) {
+            [self.thumbCache removeAllObjects];
+            [self.metaCache removeAllObjects];
+            [self sendCommand:@{@"cmd": @"delete_all_files"}];
+        }
+    }];
 }
 
 - (void)deleteFileAction:(NSButton *)sender {
