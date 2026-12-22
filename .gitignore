@@ -1,0 +1,34 @@
+# Secrets & Telegram session (TUYỆT ĐỐI KHÔNG COMMIT)
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+*.session-*
+*.pem
+*.key
+*.p12
+secrets.*
+
+# Downloads & runtime data
+downloads/
+*.mp4
+*.mov
+*.mkv
+*.log
+*.pid
+
+# Python environment & cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Built macOS app bundle (rebuild bằng ./build.sh)
+*.app/
+build/
+dist/
+
+# macOS metadata
+.DS_Store
+._*
