@@ -85,6 +85,33 @@ static NSColor *TelegramBlue(void) {
 }
 @end
 
+@interface AutoNewlineURLTextView : NSTextView
+@end
+
+@implementation AutoNewlineURLTextView
+- (void)paste:(id)sender {
+    NSString *s = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+    if (!s) {
+        [super paste:sender];
+        return;
+    }
+    NSString *trimmed = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return;
+
+    NSRange sel = self.selectedRange;
+    NSString *existing = self.string ?: @"";
+    BOOL needLeadingNewline = NO;
+    if (sel.location > 0 && sel.location <= existing.length) {
+        unichar prev = [existing characterAtIndex:(sel.location - 1)];
+        if (prev != '\n' && prev != '\r') {
+            needLeadingNewline = YES;
+        }
+    }
+    NSString *toInsert = [NSString stringWithFormat:@"%@%@\n", needLeadingNewline ? @"\n" : @"", trimmed];
+    [self insertText:toInsert replacementRange:sel];
+}
+@end
+
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (strong) NSWindow *window;
 @property (strong) NSTask *worker;
@@ -342,7 +369,7 @@ static NSColor *TelegramBlue(void) {
     tvScroll.translatesAutoresizingMaskIntoConstraints = NO;
     tvScroll.hasVerticalScroller = YES;
     tvScroll.borderType = NSBezelBorder;
-    self.urlsTextView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 680, 84)];
+    self.urlsTextView = [[AutoNewlineURLTextView alloc] initWithFrame:NSMakeRect(0, 0, 680, 84)];
     self.urlsTextView.font = [NSFont monospacedSystemFontOfSize:12.5 weight:NSFontWeightRegular];
     self.urlsTextView.richText = NO;
     self.urlsTextView.automaticQuoteSubstitutionEnabled = NO;
@@ -1131,7 +1158,8 @@ static NSColor *TelegramBlue(void) {
     s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (s.length == 0) return;
     NSString *cur = [self.urlsTextView.string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    self.urlsTextView.string = cur.length == 0 ? s : [NSString stringWithFormat:@"%@\n%@", cur, s];
+    self.urlsTextView.string = cur.length == 0 ? [s stringByAppendingString:@"\n"] : [NSString stringWithFormat:@"%@\n%@\n", cur, s];
+    [self.urlsTextView setSelectedRange:NSMakeRange(self.urlsTextView.string.length, 0)];
 }
 
 - (void)persistJobs {
